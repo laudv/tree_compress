@@ -26,6 +26,8 @@ if [ "${HOSTNAME}" = "laurens-hp" ]; then
     NTHREADS=4
 elif [ "${HOSTNAME}" = "himec05" ]; then
     NTHREADS=8
+elif [ "${HOSTNAME}" = "himec01" ]; then
+    NTHREADS=20
 else
     NTHREADS=30  # assuming himec03/04
 fi

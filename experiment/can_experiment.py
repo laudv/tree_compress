@@ -15,6 +15,8 @@ import torch.nn as nn
 from sklearn.metrics import balanced_accuracy_score
 
 import util
+import sys
+sys.path.append('../src')
 import tree_compress
 
 
@@ -23,8 +25,18 @@ def cli():
     pass
 
 @cli.command("list")
+@click.option("--penalty", type=click.Choice(["l1", "l1prune", "l2", "lrl1", "ic", "gr"]),
+              default="l2")
+@click.option("--save", is_flag=True, default=False)
+@click.option("-m", "--model_type", type=click.Choice(["xgb", "rf", "lgb", "dt"]),
+              default="xgb")
+@click.option("--linclf_type", type=click.Choice(["LogisticRegression", "Lasso"]),
+              default="Lasso")
+@click.option("--fold", default=0)
+@click.option("--abserr", default=0.005)
 @click.option("--seed", default=util.SEED)
-def print_configs(seed):
+@click.option("--silent", is_flag=True, default=False)
+def print_configs(penalty, save, model_type, linclf_type, fold, abserr, seed, silent):
     for dname in util.DNAMES_SUBSUB:
         d = prada.get_dataset(dname, seed=seed, silent=True)
 
@@ -37,12 +49,15 @@ def print_configs(seed):
         for cli_param in grid:
             print("python can_experiment.py leaf_refine",
                   dname,
+                  "--save" if save else "",
                   "--penalty", cli_param["penalty"],
+                  "--model_type", model_type,
+                  "--linclf_type", linclf_type,
                   "--fold", cli_param["fold"],
+                  "--abserr", abserr,
                   "--seed", seed,
-                  "--abserr 0.005",
                   "--silent")
-
+            
         ## also include xgbl1
         #for fold in folds:
         #    print("python xgbl1_experiment.py compress",
@@ -57,14 +72,19 @@ def print_configs(seed):
 @click.argument("dname")
 @click.option("--penalty", type=click.Choice(["l1", "l1prune", "l2", "lrl1", "ic", "gr"]),
               default="l2")
+@click.option("--save", is_flag=True, default=False)
+@click.option("-m", "--model_type", type=click.Choice(["xgb", "rf", "lgb", "dt"]),
+              default="xgb")
+@click.option("--linclf_type", type=click.Choice(["LogisticRegression", "Lasso"]),
+              default="Lasso")
 @click.option("--fold", default=0)
 @click.option("--abserr", default=0.005)
 @click.option("--seed", default=util.SEED)
 @click.option("--silent", is_flag=True, default=False)
-def leaf_refine_cmd(dname, penalty, fold, abserr, seed, silent):
+def leaf_refine_cmd(dname, penalty, save,model_type, linclf_type, fold, abserr, seed, silent):
     # fixed parameters for workshop paper
-    model_type = "xgb"
-    linclf_type = "Lasso"
+    #model_type = "xgb"
+    #linclf_type = "LogisticRegression"
 
     np.random.seed(seed)
     torch.manual_seed(seed)
@@ -143,14 +163,16 @@ def leaf_refine_cmd(dname, penalty, fold, abserr, seed, silent):
         sparse_valid_x = transform_data_sparse(at_orig, dvalid.X)
 
         if penalty == "lrl1":
-
             #device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
             alpha_list = [0.1,0.2,0.3,0.4,0.5,0.6,0.7,0.8,0.9,0.925,0.955,0.975,1]
             for alpha in alpha_list:
                 refiner.set_params(at_orig, alpha)
                 refiner.refine(50, sparse_train_x, dtrain.y)
                 preds = refiner(torch.from_numpy(sparse_valid_x.todense())).detach().numpy()
-                score = dvalid.metric(preds > 0.0)
+                if linclf_type == "Lasso":
+                    score = dvalid.metric(preds > 0.0)
+                else:
+                    score = dvalid.metric(preds > 0.5)
                 at_compr = at_orig.copy()
                 at_compr = set_new_addtree(
                     refiner.tree_weights.detach().numpy(),
@@ -181,28 +203,39 @@ def leaf_refine_cmd(dname, penalty, fold, abserr, seed, silent):
         elif penalty == "gr":
             alpha_list = [10000, 1000, 100, 10, 1, 0.1, 0.01, 0.001, 0.0001, 0.00001]
             for alpha in  alpha_list:
+                accuratest = mvalid
                 refiner.set_params(C = 1/alpha)
-                with warnings.catch_warnings():
-                    warnings.filterwarnings("ignore", category=ConvergenceWarning)
-                    refiner.fit(sparse_train_x, dtrain.y)
-                at_temp_refined = at_orig.copy()
-                at_temp_refined = set_new_leaf_vals(at_temp_refined, refiner.intercept_[0], refiner.coef_[0])
-                at_temp_pruned = veritas.AddTree(at_orig.num_leaf_values(), at_orig.get_type())
-                for tree_index, t in enumerate(at_temp_refined):
-                    nt = at_temp_pruned.add_tree()
-                    gr_prune(t,t.root(),nt,nt.root(),0.1)
-                score = dvalid.metric(at_temp_pruned)
-                num_leaves_after = at_temp_pruned.num_leafs()
-                if mvalid - score < abserr:
-                    if (smallest > num_leaves_after):
-                        smallest = num_leaves_after
-                        best_alpha = alpha
-                    elif (smallest == num_leaves_after) and (accuratest < score):
-                        smallest = num_leaves_after
-                        best_alpha = alpha
-
+                at_temp_pruned = at_orig.copy()
+                while True:
+                    sparse_valid_x = transform_data_sparse(at_temp_pruned, dvalid.X)
+                    with warnings.catch_warnings():
+                        warnings.filterwarnings("ignore", category=ConvergenceWarning)
+                        refiner.fit(sparse_train_x, dtrain.y)
+                    at_temp_refined = at_temp_pruned.copy()
+                    at_temp_refined = set_new_leaf_vals(at_temp_refined, refiner.intercept_[0], refiner.coef_[0])
+                    at_temp_pruned = veritas.AddTree(at_temp_pruned.num_leaf_values(), at_temp_pruned.get_type())
+                    for tree_index, t in enumerate(at_temp_refined):
+                        nt = at_temp_pruned.add_tree()
+                        gr_prune(t,t.root(),nt,nt.root(),0.1)
+                    score = dvalid.metric(at_temp_pruned)
+                    num_leaves_after = at_temp_pruned.num_leafs()
+                    if mvalid - score < abserr:
+                        if (smallest > num_leaves_after):
+                            smallest = num_leaves_after
+                            best_alpha = alpha
+                        elif (smallest == num_leaves_after) and (accuratest < score):
+                            smallest = num_leaves_after
+                            best_alpha = alpha
+                            accuratest = score
+                        else:
+                            break
+                    else:
+                        break
+            
+            accuratest = mvalid
             if best_alpha != 0.0:
                 refiner.set_params(C=1 / best_alpha)
+                # run refinement and pruning once
                 refiner.fit(sparse_train_x, dtrain.y)
                 at_refined_temp = at_orig.copy()
                 at_refined_temp = set_new_leaf_vals(
@@ -212,6 +245,32 @@ def leaf_refine_cmd(dname, penalty, fold, abserr, seed, silent):
                 for tree_index, t in enumerate(at_refined_temp):
                     nt = at_refined.add_tree()
                     gr_prune(t, t.root(), nt, nt.root(), 0.1)
+                # run r + p until contition satisifed
+                while True:
+                    sparse_train_x = transform_data_sparse(at_refined, dtrain.X)
+                    refiner.fit(sparse_train_x, dtrain.y)
+                    at_refined_temp = at_refined.copy()
+                    at_refined_temp = set_new_leaf_vals(
+                    at_refined_temp, refiner.intercept_[0], refiner.coef_[0]
+                )
+                    at_refined_temp_2 = veritas.AddTree(at_refined.num_leaf_values(), at_refined.get_type())
+                    for tree_index, t in enumerate(at_refined_temp):
+                        nt = at_refined_temp_2.add_tree()
+                        gr_prune(t, t.root(), nt, nt.root(), 0.1)
+                    score = dvalid.metric(at_refined_temp_2)
+                    num_leaves_after = at_refined_temp_2.num_leafs()
+                    if mvalid - score < abserr:
+                        if (smallest > num_leaves_after):
+                            smallest = num_leaves_after
+                            at_refined = at_refined_temp_2.copy()
+                        elif (smallest == num_leaves_after) and (accuratest < score):
+                            smallest = num_leaves_after
+                            accuratest = score
+                            at_refined = at_refined_temp_2.copy()
+                        else:
+                            break
+                    else:
+                        break
             else:
                 at_refined = at_orig.copy()
 
@@ -345,7 +404,8 @@ def leaf_refine_cmd(dname, penalty, fold, abserr, seed, silent):
             "nnzleafs": int(tree_compress.count_nnz_leafs(at_refined)),
             "max_depth": int(at_refined.max_depth()),
         }
-
+        if save:
+            refine_result["model_json"] = at_refined.to_json()
         refine_results.append(refine_result)
 
     results = {
@@ -384,8 +444,8 @@ def gr_prune(t, n, tc, nc, threshold):
         # this is the interesting case
         llv = t.get_leaf_value(t.left(n), 0)
         rlv = t.get_leaf_value(t.right(n), 0)
-        if np.sqrt((llv - rlv)**2) < threshold:
-            tc.set_leaf_value(nc, 0, (llv+rlv)/2)
+        if np.sum(llv**2 + rlv**2) < threshold:
+            tc.set_leaf_value(nc, 0, llv+rlv)
         else:
             split = t.get_split(n)
             tc.split(nc, split.feat_id, split.split_value)
@@ -491,7 +551,7 @@ class LRPlusL1Refiner(nn.Module):
         self.tree_weights = None
         self.base_score = None
         self.alpha = None
-        #self.sm = nn.Softmax(dim=1)
+        #self.sm = nn.Softmax()
 
     def set_params(self,at,alpha):
         self.at = at
@@ -517,6 +577,7 @@ class LRPlusL1Refiner(nn.Module):
             y += torch.matmul(x[:,offset:len(p)+offset],p) * self.tree_weights[i]
             offset += len(p)
         y += self.base_score
+        #y = self.sm(y)
         return y
     
     def refine(self, epochs, X, Y, batch_size = 128):

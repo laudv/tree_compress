@@ -22,4 +22,3 @@ def refine_leafs(data, clf):
 
 def prune_ensemble(data, clf):
     pass
-

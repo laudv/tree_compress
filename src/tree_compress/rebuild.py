@@ -151,4 +151,3 @@ class Rebuild:
         self.mtrain, self.mvalid, self.mtest = self._get_metrics(self.at)
         print(f"    {self.mtrain*100:5.1f}, {self.mvalid*100:5.1f}")
 
-
